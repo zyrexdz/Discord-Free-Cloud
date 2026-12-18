@@ -86,6 +86,10 @@ func DecryptChunk(encryptedPayload []byte, key []byte, additionalData []byte) ([
 	return plaintext, nil
 }
 
+func ChunkAAD(plaintextSHA256 string) []byte {
+	return []byte("discord-free-cloud:chunk:v2:" + plaintextSHA256)
+}
+
 func ComputeSHA256(data []byte) string {
 	h := sha256.Sum256(data)
 	return hex.EncodeToString(h[:])

@@ -217,6 +217,7 @@ func (d *Database) migrate() error {
 	}
 
 	_, _ = d.db.Exec("ALTER TABLE channels ADD COLUMN guild_id TEXT DEFAULT ''")
+	_, _ = d.db.Exec("ALTER TABLE channels ADD COLUMN dead INTEGER DEFAULT 0")
 	_, _ = d.db.Exec("ALTER TABLE channels ADD COLUMN bot_token TEXT DEFAULT ''")
 	_, _ = d.db.Exec("ALTER TABLE chunks ADD COLUMN guild_id TEXT DEFAULT ''")
 	_, _ = d.db.Exec("ALTER TABLE bot_nodes ADD COLUMN storage_bytes INTEGER DEFAULT 0")
@@ -324,6 +325,27 @@ func (d *Database) ClearChannelsForGuild(guildID string) error {
 	return err
 }
 
+func (d *Database) MarkChannelDead(channelID string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	_, err := d.db.Exec(`UPDATE channels SET dead = 1 WHERE channel_id = ?`, channelID)
+	return err
+}
+
+func (d *Database) CountLiveStorageChannels(guildID string) int {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	query := `SELECT COUNT(*) FROM channels WHERE is_metadata = 0 AND COALESCE(dead, 0) = 0`
+	var args []any
+	if guildID != "" {
+		query += ` AND guild_id = ?`
+		args = append(args, guildID)
+	}
+	var count int
+	_ = d.db.QueryRow(query, args...).Scan(&count)
+	return count
+}
+
 func (d *Database) AddChannel(channelID, channelName, webhookURL string, isMetadata bool) error {
 	return d.AddChannelWithGuild(channelID, channelName, webhookURL, "", "", isMetadata)
 }
@@ -382,7 +404,7 @@ func (d *Database) GetStorageChannelsForGuild(guildID string) ([]ChannelRecord, 
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
-	query := `SELECT id, channel_id, channel_name, webhook_url, COALESCE(guild_id, ''), COALESCE(bot_token, ''), is_metadata FROM channels WHERE is_metadata = 0`
+	query := `SELECT id, channel_id, channel_name, webhook_url, COALESCE(guild_id, ''), COALESCE(bot_token, ''), is_metadata FROM channels WHERE is_metadata = 0 AND COALESCE(dead, 0) = 0`
 	var args []any
 	if guildID != "" {
 		query += ` AND guild_id = ?`
@@ -864,6 +886,48 @@ func (d *Database) GetPendingChunks(jobID string) ([]ChunkRecord, error) {
 		list = append(list, c)
 	}
 	return list, nil
+}
+
+func (d *Database) FindChunkByHashInGuild(sha256Hash, guildID string) (*ChunkRecord, error) {
+	if sha256Hash == "" || guildID == "" {
+		return nil, nil
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	var c ChunkRecord
+	var gID, chID, msgID, attID, attURL sql.NullString
+	err := d.db.QueryRow(`
+		SELECT id, job_id, file_id, chunk_index, byte_offset, chunk_size, sha256, COALESCE(guild_id, ''), channel_id, message_id, attachment_id, attachment_url, status, retry_count, created_at, completed_at
+		FROM chunks
+		WHERE sha256 = ? AND guild_id = ? AND status = ? AND message_id IS NOT NULL AND message_id != ''
+		ORDER BY created_at DESC LIMIT 1
+	`, sha256Hash, guildID, StatusCompleted).Scan(
+		&c.ID, &c.JobID, &c.FileID, &c.ChunkIndex, &c.ByteOffset, &c.ChunkSize, &c.SHA256,
+		&gID, &chID, &msgID, &attID, &attURL, &c.Status,
+		&c.RetryCount, &c.CreatedAt, &c.CompletedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	c.GuildID = gID.String
+	c.ChannelID = chID.String
+	c.MessageID = msgID.String
+	c.AttachmentID = attID.String
+	c.AttachmentURL = attURL.String
+	return &c, nil
+}
+
+func (d *Database) CreateChunkIfMissing(c *ChunkRecord) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	_, err := d.db.Exec(`
+		INSERT INTO chunks (id, job_id, file_id, chunk_index, byte_offset, chunk_size, sha256, guild_id, channel_id, message_id, attachment_id, attachment_url, status, retry_count, created_at, completed_at)
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+		WHERE NOT EXISTS (SELECT 1 FROM chunks WHERE id = ?)
+	`, c.ID, c.JobID, c.FileID, c.ChunkIndex, c.ByteOffset, c.ChunkSize, c.SHA256, c.GuildID, c.ChannelID, c.MessageID, c.AttachmentID, c.AttachmentURL, c.Status, c.RetryCount, c.CreatedAt, c.CompletedAt, c.ID)
+	return err
 }
 
 func (d *Database) FindChunkByHash(sha256Hash string) (*ChunkRecord, error) {
