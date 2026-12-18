@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -115,29 +116,74 @@ func main() {
 
 	passHash := settings["master_pass_hash"]
 	saltHex := settings["master_salt_hex"]
-	var salt []byte
-	if saltHex != "" {
-		salt, _ = hex.DecodeString(saltHex)
-	}
+	wrappedKeyHex := settings["master_wrapped_key"]
 
 	var masterKey []byte
-
-	if *passwordFlag != "" {
+	unlock := func(password string, allowCreate bool) ([]byte, error) {
+		salt, _ := hex.DecodeString(saltHex)
 		if len(salt) == 0 {
-			salt, _ = crypto.GenerateSalt()
-			_ = database.SetSetting("master_salt_hex", hex.EncodeToString(salt))
+			if !allowCreate {
+				return nil, errors.New("no password is set yet")
+			}
+			newSalt, err := crypto.GenerateSalt()
+			if err != nil {
+				return nil, err
+			}
+			salt = newSalt
+			saltHex = hex.EncodeToString(salt)
+			if err := database.SetSetting("master_salt_hex", saltHex); err != nil {
+				return nil, err
+			}
 		}
-		key := crypto.DeriveKey(*passwordFlag, salt)
-		computedHash := crypto.ComputeSHA256(key)
+		kek := crypto.DeriveKey(password, salt)
+		computedHash := crypto.ComputeSHA256(kek)
+
+		if wrappedKeyHex != "" {
+			wrapped, err := hex.DecodeString(wrappedKeyHex)
+			if err != nil {
+				return nil, errors.New("stored key wrap is damaged")
+			}
+			dataKey, err := crypto.UnwrapDataKey(wrapped, kek)
+			if err != nil {
+				return nil, errors.New("incorrect encryption password")
+			}
+			if passHash != computedHash {
+				_ = database.SetSetting("master_pass_hash", computedHash)
+			}
+			return dataKey, nil
+		}
+
 		if passHash != "" && passHash != computedHash {
-			log.Fatalf("incorrect encryption password")
+			return nil, errors.New("incorrect encryption password")
+		}
+		if passHash == "" && !allowCreate {
+			return nil, errors.New("no password is set yet")
 		}
 		if passHash == "" {
 			_ = database.SetSetting("master_pass_hash", computedHash)
 		}
+
+		dataKey := kek
+		wrapped, err := crypto.WrapDataKey(dataKey, kek)
+		if err != nil {
+			return nil, err
+		}
+		if err := database.SetSetting("master_wrapped_key", hex.EncodeToString(wrapped)); err != nil {
+			return nil, err
+		}
+		wrappedKeyHex = hex.EncodeToString(wrapped)
+		return dataKey, nil
+	}
+
+	switch {
+	case *passwordFlag != "":
+		key, unlockErr := unlock(*passwordFlag, passHash == "")
+		if unlockErr != nil {
+			log.Fatalf("%v", unlockErr)
+		}
 		masterKey = key
 		fmt.Println("Password verified. Drive unlocked.")
-	} else if !*noPromptFlag && isConsole(os.Stdin.Fd()) {
+	case !*noPromptFlag && isConsole(os.Stdin.Fd()):
 		if passHash != "" {
 			for attempts := 1; attempts <= 3; attempts++ {
 				pass, err := readPasswordConsole(fmt.Sprintf("Enter password (attempt %d/3): ", attempts))
@@ -145,8 +191,8 @@ func main() {
 					fmt.Println("No password entered. Drive locked.")
 					break
 				}
-				key := crypto.DeriveKey(pass, salt)
-				if crypto.ComputeSHA256(key) == passHash {
+				key, unlockErr := unlock(pass, false)
+				if unlockErr == nil {
 					masterKey = key
 					fmt.Println("Password accepted. Drive unlocked.")
 					break
@@ -156,19 +202,21 @@ func main() {
 		} else {
 			fmt.Println("Set an encryption password for your storage:")
 			pass1, err1 := readPasswordConsole("Password: ")
-			if err1 == nil && pass1 != "" {
+			if err1 == nil && len(pass1) >= 8 {
 				pass2, err2 := readPasswordConsole("Confirm password: ")
 				if err2 == nil && pass1 == pass2 {
-					salt, _ = crypto.GenerateSalt()
-					masterKey = crypto.DeriveKey(pass1, salt)
-					_ = database.SetSetting("master_salt_hex", hex.EncodeToString(salt))
-					_ = database.SetSetting("master_pass_hash", crypto.ComputeSHA256(masterKey))
-					fmt.Println("Password saved. Drive unlocked.")
+					key, unlockErr := unlock(pass1, true)
+					if unlockErr != nil {
+						fmt.Printf("Could not set password: %v\n", unlockErr)
+					} else {
+						masterKey = key
+						fmt.Println("Password saved. Drive unlocked.")
+					}
 				} else {
 					fmt.Println("Passwords did not match. Set password in browser.")
 				}
 			} else {
-				fmt.Println("Skipped. Set password in browser.")
+				fmt.Println("Skipped or too short (minimum 8 characters). Set password in browser.")
 			}
 		}
 	}

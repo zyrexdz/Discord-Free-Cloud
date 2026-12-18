@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"log"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -31,7 +33,15 @@ import (
 
 var upgrader = websocket.Upgrader{
 	CheckOrigin: func(r *http.Request) bool {
-		return true
+		origin := r.Header.Get("Origin")
+		if origin == "" {
+			return true
+		}
+		u, err := url.Parse(origin)
+		if err != nil {
+			return false
+		}
+		return u.Host == r.Host
 	},
 }
 
@@ -262,8 +272,14 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
-		if token, ok := settings["bot_token"]; ok && len(token) > 10 {
-			settings["bot_token_masked"] = token[:4] + "..." + token[len(token)-4:]
+		delete(settings, "master_pass_hash")
+		delete(settings, "master_salt_hex")
+		delete(settings, "master_wrapped_key")
+		if token, ok := settings["bot_token"]; ok {
+			if len(token) > 10 {
+				settings["bot_token_masked"] = token[:4] + "..." + token[len(token)-4:]
+			}
+			delete(settings, "bot_token")
 		}
 		jsonResponse(w, http.StatusOK, settings)
 		return
@@ -271,11 +287,12 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 
 	if r.Method == http.MethodPost {
 		var req struct {
-			BotToken       string `json:"bot_token"`
-			GuildID        string `json:"guild_id"`
-			MasterPassword string `json:"master_password"`
-			ChunkSizeBytes int    `json:"chunk_size_bytes"`
-			WorkerCount    int    `json:"worker_count"`
+			BotToken        string `json:"bot_token"`
+			GuildID         string `json:"guild_id"`
+			MasterPassword  string `json:"master_password"`
+			CurrentPassword string `json:"current_password"`
+			ChunkSizeBytes  int    `json:"chunk_size_bytes"`
+			WorkerCount     int    `json:"worker_count"`
 		}
 
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -301,16 +318,10 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			}(currToken, currGuild)
 		}
 		if req.MasterPassword != "" {
-			salt, _ := crypto.GenerateSalt()
-			masterKey := crypto.DeriveKey(req.MasterPassword, salt)
-			passHash := crypto.ComputeSHA256(masterKey)
-
-			_ = s.db.SetSetting("master_salt_hex", hex.EncodeToString(salt))
-			_ = s.db.SetSetting("master_pass_hash", passHash)
-
-			s.uploader.SetMasterKey(masterKey)
-			s.downloader.SetMasterKey(masterKey)
-			s.catalog.SetMasterKey(masterKey)
+			if err := s.changePassword(req.CurrentPassword, req.MasterPassword); err != nil {
+				jsonResponse(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
 		}
 		if req.ChunkSizeBytes > 0 {
 			_ = s.db.SetSetting("chunk_size_bytes", fmt.Sprintf("%d", req.ChunkSizeBytes))
@@ -607,21 +618,34 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 		}
 		defer file.Close()
 
-		tempDir := filepath.Join(os.TempDir(), "discord-free-cloud")
-		_ = os.MkdirAll(tempDir, 0755)
-		tempPath := filepath.Join(tempDir, header.Filename)
+		safeName := sanitizeFileName(header.Filename)
+		if safeName == "" {
+			jsonResponse(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "Invalid file name"})
+			return
+		}
 
-		dst, err := os.Create(tempPath)
+		tempDir := filepath.Join(os.TempDir(), "discord-free-cloud")
+		if err := os.MkdirAll(tempDir, 0755); err != nil {
+			jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "Could not create temporary folder: " + err.Error()})
+			return
+		}
+		tempFile, err := os.CreateTemp(tempDir, "upload-*")
 		if err != nil {
 			jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "Could not create temporary file: " + err.Error()})
 			return
 		}
-		if _, err := io.Copy(dst, file); err != nil {
-			dst.Close()
+		tempPath := tempFile.Name()
+		if _, err := io.Copy(tempFile, file); err != nil {
+			tempFile.Close()
+			_ = os.Remove(tempPath)
 			jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "Copy error: " + err.Error()})
 			return
 		}
-		dst.Close()
+		if err := tempFile.Close(); err != nil {
+			_ = os.Remove(tempPath)
+			jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "Could not finish temporary file: " + err.Error()})
+			return
+		}
 
 		parentID := r.FormValue("parent_id")
 		targetGuildID := r.FormValue("target_guild_id")
@@ -633,10 +657,11 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 				parentPath = parentRec.Path
 			}
 		}
-		virtualPath := filepath.ToSlash(filepath.Join(parentPath, header.Filename))
+		virtualPath := filepath.ToSlash(filepath.Join(parentPath, safeName))
 
 		jobID, err := s.uploader.UploadFile(context.Background(), tempPath, virtualPath, parentID, targetGuildID)
 		if err != nil {
+			_ = os.Remove(tempPath)
 			jsonResponse(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
@@ -855,18 +880,19 @@ func (s *Server) handleStreamDownload(w http.ResponseWriter, r *http.Request) {
 				if end >= fileRec.Size {
 					end = fileRec.Size - 1
 				}
-				contentLength := end - start + 1
 				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, fileRec.Size))
-				w.Header().Set("Content-Length", strconv.FormatInt(contentLength, 10))
 				w.WriteHeader(http.StatusPartialContent)
-				_ = s.downloader.StreamDownloadRange(r.Context(), fileID, start, end, w)
+				if err := s.downloader.StreamDownloadRange(r.Context(), fileID, start, end, w); err != nil {
+					log.Printf("range stream of %s stopped early: %v", fileRec.Name, err)
+				}
 				return
 			}
 		}
 	}
 
-	w.Header().Set("Content-Length", strconv.FormatInt(fileRec.Size, 10))
-	_ = s.downloader.StreamDownload(r.Context(), fileID, w)
+	if err := s.downloader.StreamDownload(r.Context(), fileID, w); err != nil {
+		log.Printf("stream of %s stopped early: %v", fileRec.Name, err)
+	}
 }
 
 func (s *Server) handleCreateTextFile(w http.ResponseWriter, r *http.Request) {
@@ -895,16 +921,31 @@ func (s *Server) handleCreateTextFile(w http.ResponseWriter, r *http.Request) {
 	if targetName == "" {
 		targetName = strings.TrimSpace(req.Filename)
 	}
+	targetName = sanitizeFileName(targetName)
 	if targetName == "" {
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "File name is required"})
 		return
 	}
 
 	tempDir := filepath.Join(os.TempDir(), "discord-free-cloud")
-	_ = os.MkdirAll(tempDir, 0755)
-	tempPath := filepath.Join(tempDir, targetName)
-
-	if err := os.WriteFile(tempPath, []byte(req.Content), 0644); err != nil {
+	if err := os.MkdirAll(tempDir, 0755); err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	tempFile, err := os.CreateTemp(tempDir, "text-*")
+	if err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	tempPath := tempFile.Name()
+	if _, err := tempFile.Write([]byte(req.Content)); err != nil {
+		tempFile.Close()
+		_ = os.Remove(tempPath)
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if err := tempFile.Close(); err != nil {
+		_ = os.Remove(tempPath)
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
@@ -920,6 +961,7 @@ func (s *Server) handleCreateTextFile(w http.ResponseWriter, r *http.Request) {
 
 	jobID, err := s.uploader.UploadFile(context.Background(), tempPath, virtualPath, req.ParentID)
 	if err != nil {
+		_ = os.Remove(tempPath)
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
@@ -1013,19 +1055,30 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 	})
 
 	type discordDeleteItem struct {
-		channelID string
-		messageID string
-		guildID   string
+		channelID  string
+		messageID  string
+		guildID    string
+		webhookURL string
 	}
 	var discordDeletes []discordDeleteItem
+
+	webhookByChannel := make(map[string]string)
+	if channels, err := s.db.GetStorageChannels(); err == nil {
+		for _, ch := range channels {
+			if ch.WebhookURL != "" {
+				webhookByChannel[ch.ChannelID] = ch.WebhookURL
+			}
+		}
+	}
 
 	for _, dt := range deleteTargets {
 		for _, chunk := range dt.chunks {
 			if chunk.ChannelID != "" && chunk.MessageID != "" {
 				discordDeletes = append(discordDeletes, discordDeleteItem{
-					channelID: chunk.ChannelID,
-					messageID: chunk.MessageID,
-					guildID:   chunk.GuildID,
+					channelID:  chunk.ChannelID,
+					messageID:  chunk.MessageID,
+					guildID:    chunk.GuildID,
+					webhookURL: webhookByChannel[chunk.ChannelID],
 				})
 			}
 		}
@@ -1096,14 +1149,19 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 						default:
 						}
 
-						client := s.discord
-						if item.guildID != "" {
-							if gc, ok := clientCache[item.guildID]; ok {
-								client = gc
-							}
+						var err error
+						if item.webhookURL != "" {
+							err = s.discord.DeleteWebhookMessage(ctx, item.webhookURL, item.messageID)
 						}
-
-						err := client.DeleteMessage(ctx, item.channelID, item.messageID)
+						if item.webhookURL == "" || err != nil {
+							client := s.discord
+							if item.guildID != "" {
+								if gc, ok := clientCache[item.guildID]; ok {
+									client = gc
+								}
+							}
+							err = client.DeleteMessage(ctx, item.channelID, item.messageID)
+						}
 						if err != nil {
 							atomic.AddInt64(&failedCount, 1)
 							log.Printf("could not delete message %s in channel %s: %v", item.messageID, item.channelID, err)
@@ -1293,6 +1351,13 @@ func (s *Server) syncAllBotGuilds(ctx context.Context) (int, error) {
 
 		botDetails, err := s.discord.GetBotDetails(ctx, token)
 		if err != nil {
+			for _, n := range existingNodes {
+				if n.BotToken == token && n.Status != "Invalid Token" {
+					n.Status = "Invalid Token"
+					n.PingMs = 999
+					_ = s.db.UpsertBotNode(&n)
+				}
+			}
 			continue
 		}
 
@@ -1444,7 +1509,7 @@ func (s *Server) handleBots(w http.ResponseWriter, r *http.Request) {
 			if n.PingMs > 0 && (item.PingMs == 0 || n.PingMs < item.PingMs) {
 				item.PingMs = n.PingMs
 			}
-			if n.Status == "Active" {
+			if n.Status == "Active" && item.Status != "Invalid Token" && item.Status != "Unreachable" {
 				item.Status = "Active"
 			}
 		}
@@ -1463,9 +1528,18 @@ func (s *Server) handleBots(w http.ResponseWriter, r *http.Request) {
 	for _, item := range botMap {
 		if item.GuildCount > 0 {
 			item.GuildName = strings.Join(item.Guilds, ", ")
-			item.Status = "Active"
+			if item.Status == "" {
+				item.Status = "Active"
+			}
 		} else if item.Status == "" {
 			item.Status = "Pending Server"
+		}
+		if item.BotToken != "" {
+			if len(item.BotToken) > 10 {
+				item.BotToken = item.BotToken[:4] + "..." + item.BotToken[len(item.BotToken)-4:]
+			} else {
+				item.BotToken = ""
+			}
 		}
 		result = append(result, item)
 	}
@@ -1510,10 +1584,11 @@ func (s *Server) handleAddBot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	curBotToken, _ := s.db.GetSetting("bot_token")
-	if curBotToken == "" {
-		_ = s.db.SetSetting("bot_token", token)
+	if err := s.db.SetSetting("bot_token", token); err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
 	}
+	s.discord.SetBotToken(token)
 
 	if req.GuildID != "" {
 		client := discord.NewClient(token)
@@ -1527,6 +1602,14 @@ func (s *Server) handleAddBot(w http.ResponseWriter, r *http.Request) {
 			if res.MetadataChannel.ID != "" {
 				_ = s.db.AddChannelWithGuild(res.MetadataChannel.ID, res.MetadataChannel.Name, "", req.GuildID, token, true)
 			}
+		}
+	}
+
+	nodes, _ := s.db.GetAllBotNodes()
+	for _, n := range nodes {
+		if n.Status == "Invalid Token" || n.BotToken != token {
+			n.BotToken = token
+			_ = s.db.UpsertBotNode(&n)
 		}
 	}
 
@@ -1942,32 +2025,20 @@ func (s *Server) handleAuthUnlock(w http.ResponseWriter, r *http.Request) {
 	}
 
 	passHash, _ := s.db.GetSetting("master_pass_hash")
-	saltHex, _ := s.db.GetSetting("master_salt_hex")
-
-	var salt []byte
-	if saltHex != "" {
-		salt, _ = hex.DecodeString(saltHex)
-	}
-	if len(salt) == 0 {
-		salt, _ = crypto.GenerateSalt()
-		_ = s.db.SetSetting("master_salt_hex", hex.EncodeToString(salt))
+	if passHash == "" {
+		jsonResponse(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "No password is set yet"})
+		return
 	}
 
-	masterKey := crypto.DeriveKey(req.Password, salt)
-	computedHash := crypto.ComputeSHA256(masterKey)
-
-	if passHash != "" && passHash != computedHash {
+	if !s.verifyPassword(req.Password) {
 		jsonResponse(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "Incorrect password"})
 		return
 	}
 
-	if passHash == "" {
-		_ = s.db.SetSetting("master_pass_hash", computedHash)
+	if _, err := s.unlockWithPassword(req.Password); err != nil {
+		jsonResponse(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": err.Error()})
+		return
 	}
-
-	s.uploader.SetMasterKey(masterKey)
-	s.downloader.SetMasterKey(masterKey)
-	s.catalog.SetMasterKey(masterKey)
 
 	jsonResponse(w, http.StatusOK, map[string]any{
 		"ok":     true,
@@ -1982,28 +2053,204 @@ func (s *Server) handleAuthSetPassword(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Password string `json:"password"`
+		Password        string `json:"password"`
+		CurrentPassword string `json:"current_password"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Password == "" {
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "Password cannot be empty"})
 		return
 	}
 
-	salt, _ := crypto.GenerateSalt()
-	masterKey := crypto.DeriveKey(req.Password, salt)
-	passHash := crypto.ComputeSHA256(masterKey)
+	existingHash, _ := s.db.GetSetting("master_pass_hash")
+	if existingHash != "" {
+		if err := s.changePassword(req.CurrentPassword, req.Password); err != nil {
+			jsonResponse(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		jsonResponse(w, http.StatusOK, map[string]any{"ok": true, "status": "password_updated"})
+		return
+	}
 
-	_ = s.db.SetSetting("master_salt_hex", hex.EncodeToString(salt))
-	_ = s.db.SetSetting("master_pass_hash", passHash)
+	if len(req.Password) < minPasswordLength {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"ok": false, "error": fmt.Sprintf("password must be at least %d characters", minPasswordLength)})
+		return
+	}
 
-	s.uploader.SetMasterKey(masterKey)
-	s.downloader.SetMasterKey(masterKey)
-	s.catalog.SetMasterKey(masterKey)
+	salt, err := crypto.GenerateSalt()
+	if err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	kek := crypto.DeriveKey(req.Password, salt)
+	dataKey, err := crypto.NewDataKey()
+	if err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	wrapped, err := crypto.WrapDataKey(dataKey, kek)
+	if err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+
+	if err := s.db.SetSetting("master_salt_hex", hex.EncodeToString(salt)); err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if err := s.db.SetSetting("master_pass_hash", crypto.ComputeSHA256(kek)); err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if err := s.db.SetSetting("master_wrapped_key", hex.EncodeToString(wrapped)); err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+
+	s.setDataKey(dataKey)
 
 	jsonResponse(w, http.StatusOK, map[string]any{
 		"ok":     true,
 		"status": "password_set",
 	})
+}
+
+const minPasswordLength = 8
+
+func (s *Server) unlockWithPassword(password string) (bool, error) {
+	saltHex, _ := s.db.GetSetting("master_salt_hex")
+	passHash, _ := s.db.GetSetting("master_pass_hash")
+	wrappedKeyHex, _ := s.db.GetSetting("master_wrapped_key")
+
+	if passHash != "" && saltHex == "" {
+		return false, errors.New("password record is incomplete")
+	}
+
+	var salt []byte
+	if saltHex != "" {
+		salt, _ = hex.DecodeString(saltHex)
+	}
+	if len(salt) == 0 {
+		return false, errors.New("no password has been set yet")
+	}
+
+	kek := crypto.DeriveKey(password, salt)
+	computedHash := crypto.ComputeSHA256(kek)
+
+	if wrappedKeyHex != "" {
+		wrapped, err := hex.DecodeString(wrappedKeyHex)
+		if err != nil {
+			return false, fmt.Errorf("stored key wrap is damaged")
+		}
+		dataKey, err := crypto.UnwrapDataKey(wrapped, kek)
+		if err != nil {
+			return false, errors.New("incorrect password")
+		}
+		s.setDataKey(dataKey)
+		if passHash != "" && passHash != computedHash {
+			_ = s.db.SetSetting("master_pass_hash", computedHash)
+		}
+		return true, nil
+	}
+
+	if passHash == "" || passHash != computedHash {
+		return false, errors.New("incorrect password")
+	}
+
+	dataKey := kek
+	wrapped, err := crypto.WrapDataKey(dataKey, kek)
+	if err != nil {
+		return false, err
+	}
+	if err := s.db.SetSetting("master_wrapped_key", hex.EncodeToString(wrapped)); err != nil {
+		return false, err
+	}
+	s.setDataKey(dataKey)
+	return true, nil
+}
+
+func (s *Server) setDataKey(dataKey []byte) {
+	s.uploader.SetMasterKey(dataKey)
+	s.downloader.SetMasterKey(dataKey)
+	s.catalog.SetMasterKey(dataKey)
+}
+
+func (s *Server) verifyPassword(password string) bool {
+	saltHex, _ := s.db.GetSetting("master_salt_hex")
+	wrappedKeyHex, _ := s.db.GetSetting("master_wrapped_key")
+	passHash, _ := s.db.GetSetting("master_pass_hash")
+	if saltHex == "" {
+		return false
+	}
+	salt, err := hex.DecodeString(saltHex)
+	if err != nil || len(salt) == 0 {
+		return false
+	}
+	kek := crypto.DeriveKey(password, salt)
+	if wrappedKeyHex != "" {
+		wrapped, err := hex.DecodeString(wrappedKeyHex)
+		if err != nil {
+			return false
+		}
+		if _, err := crypto.UnwrapDataKey(wrapped, kek); err != nil {
+			return false
+		}
+		return passHash == "" || passHash == crypto.ComputeSHA256(kek)
+	}
+	return passHash == crypto.ComputeSHA256(kek)
+}
+
+func (s *Server) changePassword(currentPassword, newPassword string) error {
+	if len(newPassword) < minPasswordLength {
+		return fmt.Errorf("password must be at least %d characters", minPasswordLength)
+	}
+	if currentPassword == "" {
+		return errors.New("current password is required")
+	}
+	if !s.verifyPassword(currentPassword) {
+		return errors.New("incorrect current password")
+	}
+
+	dataKey := s.uploader.MasterKeyCopy()
+	if len(dataKey) != crypto.KeyLength {
+		return errors.New("drive is locked")
+	}
+
+	salt, err := crypto.GenerateSalt()
+	if err != nil {
+		return err
+	}
+	kek := crypto.DeriveKey(newPassword, salt)
+	wrapped, err := crypto.WrapDataKey(dataKey, kek)
+	if err != nil {
+		return err
+	}
+	if err := s.db.SetSetting("master_salt_hex", hex.EncodeToString(salt)); err != nil {
+		return err
+	}
+	if err := s.db.SetSetting("master_pass_hash", crypto.ComputeSHA256(kek)); err != nil {
+		return err
+	}
+	if err := s.db.SetSetting("master_wrapped_key", hex.EncodeToString(wrapped)); err != nil {
+		return err
+	}
+	return nil
+}
+
+func sanitizeFileName(name string) string {
+	name = strings.TrimSpace(name)
+	name = strings.ReplaceAll(name, "\\", "/")
+	if idx := strings.LastIndex(name, "/"); idx >= 0 {
+		name = name[idx+1:]
+	}
+	name = strings.ReplaceAll(name, ":", "")
+	name = strings.Trim(name, ". ")
+	if name == "" || name == "." || name == ".." {
+		return ""
+	}
+	if len(name) > 180 {
+		name = name[:180]
+	}
+	return name
 }
 
 func jsonResponse(w http.ResponseWriter, status int, data any) {

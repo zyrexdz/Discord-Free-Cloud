@@ -27,7 +27,17 @@ const (
 var (
 	ErrRateLimited = errors.New("discord rate limit reached please wait")
 	ErrNotFound    = errors.New("discord item not found")
+	ErrForbidden   = errors.New("discord refused the bot (401/403)")
 )
+
+type HTTPStatusError struct {
+	Status int
+	Body   string
+}
+
+func (e *HTTPStatusError) Error() string {
+	return fmt.Sprintf("discord returned status %d", e.Status)
+}
 
 type RateLimitTracker struct {
 	mu        sync.RWMutex
@@ -35,17 +45,23 @@ type RateLimitTracker struct {
 }
 
 func (r *RateLimitTracker) Wait() {
-	r.mu.RLock()
-	until := r.blockedTo
-	r.mu.RUnlock()
+	for {
+		r.mu.RLock()
+		until := r.blockedTo
+		r.mu.RUnlock()
 
-	now := time.Now()
-	if until.After(now) {
-		time.Sleep(until.Sub(now))
+		wait := time.Until(until)
+		if wait <= 0 {
+			return
+		}
+		time.Sleep(wait + 25*time.Millisecond)
 	}
 }
 
 func (r *RateLimitTracker) Block(duration time.Duration) {
+	if duration <= 0 {
+		return
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	target := time.Now().Add(duration)
@@ -196,7 +212,9 @@ func (c *Client) UploadChunk(ctx context.Context, channelID, webhookURL, filenam
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
 			lastErr = err
-			time.Sleep(time.Duration(100+rand.Intn(200)) * time.Millisecond)
+			if !sleepWithContext(ctx, time.Duration(100+rand.Intn(200))*time.Millisecond) {
+				return nil, ctx.Err()
+			}
 			continue
 		}
 
@@ -229,7 +247,9 @@ func (c *Client) UploadChunk(ctx context.Context, channelID, webhookURL, filenam
 			}
 
 			lastErr = fmt.Errorf("rate limited waiting %.2f seconds", backoffSec)
-			time.Sleep(sleepDuration)
+			if !sleepWithContext(ctx, sleepDuration) {
+				return nil, ctx.Err()
+			}
 			continue
 		}
 
@@ -254,6 +274,10 @@ func (c *Client) UploadChunk(ctx context.Context, channelID, webhookURL, filenam
 				AttachmentURL: msg.Attachments[0].URL,
 				ChannelID:     resChannelID,
 			}, nil
+		}
+
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound {
+			return nil, &HTTPStatusError{Status: resp.StatusCode, Body: string(respBody)}
 		}
 
 		lastErr = fmt.Errorf("upload returned status %d", resp.StatusCode)
@@ -300,7 +324,9 @@ func (c *Client) AttachmentURL(ctx context.Context, channelID, messageID, attach
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
-			time.Sleep(time.Duration(100+rand.Intn(200)) * time.Millisecond)
+			if !sleepWithContext(ctx, time.Duration(100+rand.Intn(200))*time.Millisecond) {
+				return "", ctx.Err()
+			}
 			continue
 		}
 
@@ -320,7 +346,9 @@ func (c *Client) AttachmentURL(ctx context.Context, channelID, messageID, attach
 			} else {
 				c.getLimiter(channelID).Block(sleepDuration)
 			}
-			time.Sleep(sleepDuration)
+			if !sleepWithContext(ctx, sleepDuration) {
+				return "", ctx.Err()
+			}
 			continue
 		}
 
@@ -383,7 +411,9 @@ func (c *Client) DownloadChunk(ctx context.Context, directURL string) ([]byte, e
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
-			time.Sleep(time.Duration(100+rand.Intn(200)) * time.Millisecond)
+			if !sleepWithContext(ctx, time.Duration(100+rand.Intn(200))*time.Millisecond) {
+				return nil, ctx.Err()
+			}
 			continue
 		}
 
@@ -406,6 +436,20 @@ func (c *Client) DownloadChunk(ctx context.Context, directURL string) ([]byte, e
 	}
 
 	return nil, errors.New("could not download file bytes")
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 func (c *Client) DeleteMessage(ctx context.Context, channelID, messageID string) error {
@@ -433,7 +477,9 @@ func (c *Client) DeleteMessage(ctx context.Context, channelID, messageID string)
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
-			time.Sleep(time.Duration(100+rand.Intn(200)) * time.Millisecond)
+			if !sleepWithContext(ctx, time.Duration(100+rand.Intn(200))*time.Millisecond) {
+				return ctx.Err()
+			}
 			continue
 		}
 
@@ -468,7 +514,9 @@ func (c *Client) DeleteMessage(ctx context.Context, channelID, messageID string)
 				c.getLimiter(channelID).Block(sleepDuration)
 			}
 
-			time.Sleep(sleepDuration)
+			if !sleepWithContext(ctx, sleepDuration) {
+				return ctx.Err()
+			}
 			continue
 		}
 
@@ -477,10 +525,88 @@ func (c *Client) DeleteMessage(ctx context.Context, channelID, messageID string)
 			continue
 		}
 
-		return fmt.Errorf("delete message returned status %d", resp.StatusCode)
+		return &HTTPStatusError{Status: resp.StatusCode, Body: string(respBody)}
 	}
 
 	return fmt.Errorf("delete message failed after %d retries", MaxRetries)
+}
+
+func (c *Client) WebhookAlive(ctx context.Context, webhookURL string) bool {
+	if webhookURL == "" {
+		return false
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", webhookURL, nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("User-Agent", "DiscordFreeCloud/1.0")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return true
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return false
+	}
+	return true
+}
+
+func (c *Client) DeleteWebhookMessage(ctx context.Context, webhookURL, messageID string) error {
+	if webhookURL == "" || messageID == "" {
+		return nil
+	}
+	url := strings.TrimRight(webhookURL, "/") + "/messages/" + messageID
+
+	for attempt := 0; attempt < MaxRetries; attempt++ {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+
+		req, err := http.NewRequestWithContext(ctx, "DELETE", url, nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("User-Agent", "DiscordFreeCloud/1.0")
+
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			if !sleepWithContext(ctx, time.Duration(100+rand.Intn(200))*time.Millisecond) {
+				return ctx.Err()
+			}
+			continue
+		}
+		respBody, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+
+		if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNotFound {
+			return nil
+		}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			var rl rateLimitResponse
+			_ = json.Unmarshal(respBody, &rl)
+			backoffSec := rl.RetryAfter
+			if backoffSec <= 0 {
+				backoffSec = float64(attempt+1) * 1.5
+			}
+			if !sleepWithContext(ctx, time.Duration(backoffSec*float64(time.Second))) {
+				return ctx.Err()
+			}
+			continue
+		}
+		if resp.StatusCode >= 500 {
+			if !sleepWithContext(ctx, time.Duration((attempt+1)*300)*time.Millisecond) {
+				return ctx.Err()
+			}
+			continue
+		}
+		return &HTTPStatusError{Status: resp.StatusCode, Body: string(respBody)}
+	}
+	return fmt.Errorf("delete webhook message failed after %d retries", MaxRetries)
 }
 
 func (c *Client) DeleteChannel(ctx context.Context, channelID string) error {
@@ -508,7 +634,9 @@ func (c *Client) DeleteChannel(ctx context.Context, channelID string) error {
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
-			time.Sleep(time.Duration(100+rand.Intn(200)) * time.Millisecond)
+			if !sleepWithContext(ctx, time.Duration(100+rand.Intn(200))*time.Millisecond) {
+				return ctx.Err()
+			}
 			continue
 		}
 
@@ -543,7 +671,9 @@ func (c *Client) DeleteChannel(ctx context.Context, channelID string) error {
 				c.getLimiter(channelID).Block(sleepDuration)
 			}
 
-			time.Sleep(sleepDuration)
+			if !sleepWithContext(ctx, sleepDuration) {
+				return ctx.Err()
+			}
 			continue
 		}
 
@@ -552,7 +682,7 @@ func (c *Client) DeleteChannel(ctx context.Context, channelID string) error {
 			continue
 		}
 
-		return fmt.Errorf("delete channel returned status %d", resp.StatusCode)
+		return &HTTPStatusError{Status: resp.StatusCode, Body: string(respBody)}
 	}
 
 	return fmt.Errorf("delete channel failed after %d retries", MaxRetries)
@@ -611,27 +741,16 @@ func (c *Client) CleanExistingStorageChannels(ctx context.Context, guildID strin
 	_ = json.Unmarshal(body, &channels)
 
 	deletedCount := 0
-	var categoriesToDelete []string
 
 	for _, ch := range channels {
 		normName := strings.ToLower(strings.ReplaceAll(ch.Name, "-", " "))
-		if strings.EqualFold(ch.Name, "general") || strings.Contains(normName, "metadata") || strings.Contains(normName, "catalog") {
+		if ch.Type != 0 {
 			continue
 		}
-
-		if ch.Type == 0 {
-			if strings.Contains(normName, "part") || strings.Contains(normName, "shard") || strings.Contains(normName, "chunk") || strings.Contains(normName, "storage") || ch.ParentID != "" {
-				_ = c.DeleteChannel(ctx, ch.ID)
-				deletedCount++
-				time.Sleep(100 * time.Millisecond)
-			}
-		} else if ch.Type == 4 {
-			categoriesToDelete = append(categoriesToDelete, ch.ID)
+		if !strings.HasPrefix(normName, "storage") && !strings.HasPrefix(normName, "part") && !strings.HasPrefix(normName, "shard") {
+			continue
 		}
-	}
-
-	for _, catID := range categoriesToDelete {
-		_ = c.DeleteChannel(ctx, catID)
+		_ = c.DeleteChannel(ctx, ch.ID)
 		deletedCount++
 		time.Sleep(100 * time.Millisecond)
 	}
@@ -742,6 +861,29 @@ func (c *Client) CreateChannel(ctx context.Context, guildID, categoryID, channel
 	}, nil
 }
 
+func (c *Client) ReuseOrCreateWebhook(ctx context.Context, channelID, channelName string) (*Webhook, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", fmt.Sprintf("%s/channels/%s/webhooks", DiscordAPIBase, channelID), nil)
+	if err == nil {
+		req.Header.Set("Authorization", "Bot "+c.botToken)
+		resp, listErr := c.httpClient.Do(req)
+		if listErr == nil {
+			var hooks []Webhook
+			_ = json.NewDecoder(resp.Body).Decode(&hooks)
+			resp.Body.Close()
+			for i := range hooks {
+				if hooks[i].URL != "" {
+					return &hooks[i], nil
+				}
+				if hooks[i].Token != "" && hooks[i].ID != "" {
+					hooks[i].URL = fmt.Sprintf("https://discord.com/api/webhooks/%s/%s", hooks[i].ID, hooks[i].Token)
+					return &hooks[i], nil
+				}
+			}
+		}
+	}
+	return c.CreateWebhook(ctx, channelID, channelName)
+}
+
 func (c *Client) CreateWebhook(ctx context.Context, channelID, channelName string) (*Webhook, error) {
 	whPayload := map[string]string{
 		"name": fmt.Sprintf("%s Uploader", channelName),
@@ -840,8 +982,8 @@ func (c *Client) SetupServer(ctx context.Context, guildID string) (*SetupResult,
 			if strings.Contains(normName, "metadata") || strings.Contains(normName, "catalog") {
 				metaChannel = &ch
 			} else if strings.HasPrefix(normName, "storage") || strings.HasPrefix(normName, "part") || strings.HasPrefix(normName, "shard") {
-				wh, _ := c.CreateWebhook(ctx, ch.ID, ch.Name)
-				if wh != nil && wh.URL != "" {
+				wh, err := c.ReuseOrCreateWebhook(ctx, ch.ID, ch.Name)
+				if err == nil && wh != nil && wh.URL != "" {
 					storageChannels = append(storageChannels, ProvisionItem{
 						Channel: ch,
 						Webhook: *wh,
@@ -1131,10 +1273,17 @@ func (c *Client) CheckNodes(ctx context.Context, nodes []db.BotNodeRecord) []db.
 				if gErr == nil && gName != "" {
 					updated[idx].GuildName = gName
 					updated[idx].ChannelCount = chCount
+				} else if gErr != nil {
+					updated[idx].Status = "Server Removed"
+					updated[idx].PingMs = 999
 				}
 			} else {
-				updated[idx].Status = "Unreachable"
 				updated[idx].PingMs = 999
+				if strings.Contains(err.Error(), "401") || strings.Contains(err.Error(), "invalid bot token") {
+					updated[idx].Status = "Invalid Token"
+				} else {
+					updated[idx].Status = "Unreachable"
+				}
 			}
 		}(i)
 	}

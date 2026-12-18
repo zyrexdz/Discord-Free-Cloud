@@ -164,24 +164,29 @@ func (s *Manager) Restore(ctx context.Context, metaChannelID string) (*Snapshot,
 	for _, f := range manifest.Files {
 		_ = s.db.UpsertFile(&f)
 	}
+
+	jobsSeen := make(map[string]bool)
 	for _, ch := range manifest.Chunks {
-		if ch.JobID != "" {
-			_ = s.db.CreateJob(&db.JobRecord{
-				ID:              ch.JobID,
-				Type:            "UPLOAD",
-				FileID:          ch.FileID,
-				FilePath:        "",
-				TotalBytes:      int64(ch.ChunkSize),
-				TotalChunks:     1,
-				CompletedChunks: 1,
-				Status:          db.JobStatusCompleted,
-				CreatedAt:       time.Now().Unix(),
-			})
+		if ch.JobID != "" && !jobsSeen[ch.JobID] {
+			jobsSeen[ch.JobID] = true
+			if _, err := s.db.GetJob(ch.JobID); err != nil {
+				_ = s.db.CreateJob(&db.JobRecord{
+					ID:              ch.JobID,
+					Type:            "UPLOAD",
+					FileID:          ch.FileID,
+					FilePath:        "",
+					TotalBytes:      0,
+					TotalChunks:     0,
+					CompletedChunks: 0,
+					Status:          db.JobStatusCompleted,
+					CreatedAt:       time.Now().Unix(),
+				})
+			}
 		}
-		_ = s.db.CreateChunk(&ch)
+		_ = s.db.CreateChunkIfMissing(&ch)
 	}
 	for _, ch := range manifest.StorageChannels {
-		_ = s.db.AddChannel(ch.ChannelID, ch.ChannelName, ch.WebhookURL, false)
+		_ = s.db.AddChannelWithGuild(ch.ChannelID, ch.ChannelName, ch.WebhookURL, ch.GuildID, ch.BotToken, ch.IsMetadata)
 	}
 
 	return &manifest, nil
