@@ -157,7 +157,7 @@ func (e *Engine) fetchChunk(ctx context.Context, fileID string, chunk db.ChunkRe
 		return cached, nil
 	}
 
-	bytes, err := e.fetchSingleChunk(ctx, fileID, chunk, key)
+	bytes, err := e.fetchSingleChunk(ctx, chunk, key)
 	if err == nil && len(bytes) > 0 {
 		e.putCachedChunk(cacheKey, bytes)
 		return bytes, nil
@@ -167,7 +167,7 @@ func (e *Engine) fetchChunk(ctx context.Context, fileID string, chunk db.ChunkRe
 	if err2 == nil {
 		for _, alt := range allChunks {
 			if alt.ID != chunk.ID && alt.ChunkIndex == chunk.ChunkIndex && alt.Status == db.StatusCompleted {
-				altBytes, altErr := e.fetchSingleChunk(ctx, fileID, alt, key)
+				altBytes, altErr := e.fetchSingleChunk(ctx, alt, key)
 				if altErr == nil && len(altBytes) > 0 {
 					e.putCachedChunk(cacheKey, altBytes)
 					return altBytes, nil
@@ -179,7 +179,7 @@ func (e *Engine) fetchChunk(ctx context.Context, fileID string, chunk db.ChunkRe
 	return nil, err
 }
 
-func (e *Engine) fetchSingleChunk(ctx context.Context, fileID string, chunk db.ChunkRecord, key []byte) ([]byte, error) {
+func (e *Engine) fetchSingleChunk(ctx context.Context, chunk db.ChunkRecord, key []byte) ([]byte, error) {
 	var encBytes []byte
 	var err error
 
@@ -203,36 +203,84 @@ func (e *Engine) fetchSingleChunk(ctx context.Context, fileID string, chunk db.C
 
 	rawPayload := crypto.UnwrapPNG(encBytes)
 
-	var candidates [][]byte
-	candidates = append(candidates, []byte(fmt.Sprintf("%s:%d", fileID, chunk.ChunkIndex)))
-	if chunk.FileID != "" && chunk.FileID != fileID {
-		candidates = append(candidates, []byte(fmt.Sprintf("%s:%d", chunk.FileID, chunk.ChunkIndex)))
-	}
-	if chunk.SHA256 != "" {
-		if origs, err := e.db.FindChunksByHash(chunk.SHA256); err == nil {
-			for _, o := range origs {
-				candidates = append(candidates, []byte(fmt.Sprintf("%s:%d", o.FileID, o.ChunkIndex)))
-			}
-		}
-	}
-	candidates = append(candidates, []byte("discord_chunk_v1"))
-	candidates = append(candidates, []byte(fmt.Sprintf("chunk:%d", chunk.ChunkIndex)))
-	candidates = append(candidates, nil)
-
-	var decryptedBytes []byte
-	for _, aad := range candidates {
-		dec, decErr := crypto.DecryptChunk(rawPayload, key, aad)
-		if decErr == nil && len(dec) > 0 {
-			decryptedBytes = dec
-			break
-		}
-	}
-
-	if decryptedBytes == nil {
-		return nil, fmt.Errorf("unlock error on part %d %w", chunk.ChunkIndex, crypto.ErrDecryptionFailed)
+	decryptedBytes, decErr := decryptChunkPayload(rawPayload, key, chunk)
+	if decErr != nil {
+		return nil, fmt.Errorf("unlock error on part %d %w", chunk.ChunkIndex, decErr)
 	}
 
 	return decryptedBytes, nil
+}
+
+func decryptChunkPayload(rawPayload, key []byte, chunk db.ChunkRecord) ([]byte, error) {
+	var candidates [][]byte
+
+	if chunk.SHA256 != "" {
+		candidates = append(candidates, crypto.ChunkAAD(chunk.SHA256))
+	}
+
+	candidates = append(candidates,
+		[]byte(fmt.Sprintf("%s:%d", chunk.FileID, chunk.ChunkIndex)),
+		[]byte("discord_chunk_v1"),
+		[]byte(fmt.Sprintf("chunk:%d", chunk.ChunkIndex)),
+		nil,
+	)
+
+	for _, aad := range candidates {
+		dec, err := crypto.DecryptChunk(rawPayload, key, aad)
+		if err != nil {
+			continue
+		}
+		if chunk.SHA256 != "" && crypto.ComputeSHA256(dec) != chunk.SHA256 {
+			continue
+		}
+		if chunk.ChunkSize > 0 && len(dec) != chunk.ChunkSize {
+			continue
+		}
+		return dec, nil
+	}
+
+	return nil, crypto.ErrDecryptionFailed
+}
+
+func chunkByIndex(chunks []db.ChunkRecord, index int) (db.ChunkRecord, bool) {
+	for _, ch := range chunks {
+		if ch.ChunkIndex == index {
+			return ch, true
+		}
+	}
+	return db.ChunkRecord{}, false
+}
+
+func (e *Engine) orderedChunksForFile(fileID string) ([]db.ChunkRecord, error) {
+	allChunks, err := e.db.GetChunksForFile(fileID)
+	if err != nil {
+		return nil, err
+	}
+	if len(allChunks) == 0 {
+		return nil, nil
+	}
+
+	byIndex := make(map[int]db.ChunkRecord)
+	for _, ch := range allChunks {
+		if _, exists := byIndex[ch.ChunkIndex]; !exists {
+			byIndex[ch.ChunkIndex] = ch
+		}
+	}
+
+	ordered := make([]db.ChunkRecord, 0, len(byIndex))
+	var expectedOffset int64 = 0
+	for i := 0; i < len(byIndex); i++ {
+		ch, ok := byIndex[i]
+		if !ok {
+			return nil, fmt.Errorf("part %d is missing: the part index is incomplete", i)
+		}
+		if ch.ByteOffset != expectedOffset {
+			return nil, fmt.Errorf("part %d starts at byte %d but %d was expected: the part index is incomplete", ch.ChunkIndex, ch.ByteOffset, expectedOffset)
+		}
+		ordered = append(ordered, ch)
+		expectedOffset += int64(ch.ChunkSize)
+	}
+	return ordered, nil
 }
 
 func (e *Engine) StreamDownloadRange(ctx context.Context, fileID string, start, end int64, w io.Writer) error {
@@ -249,22 +297,12 @@ func (e *Engine) StreamDownloadRange(ctx context.Context, fileID string, start, 
 		return fmt.Errorf("file not found %w", err)
 	}
 
-	allChunks, err := e.db.GetChunksForFile(fileID)
-	if err != nil || len(allChunks) == 0 {
-		return fmt.Errorf("no uploaded parts found for %s %w", fileRec.Name, err)
+	chunks, err := e.orderedChunksForFile(fileID)
+	if err != nil {
+		return fmt.Errorf("could not map parts for %s %w", fileRec.Name, err)
 	}
-
-	chunkMap := make(map[int]db.ChunkRecord)
-	for _, ch := range allChunks {
-		if _, exists := chunkMap[ch.ChunkIndex]; !exists {
-			chunkMap[ch.ChunkIndex] = ch
-		}
-	}
-	var chunks []db.ChunkRecord
-	for i := 0; i < len(chunkMap); i++ {
-		if ch, ok := chunkMap[i]; ok {
-			chunks = append(chunks, ch)
-		}
+	if len(chunks) == 0 {
+		return fmt.Errorf("no uploaded parts found for %s", fileRec.Name)
 	}
 
 	var neededChunks []db.ChunkRecord
@@ -313,7 +351,7 @@ func (e *Engine) StreamDownloadRange(ctx context.Context, fileID string, start, 
 	}
 
 	if len(neededChunks) == 1 {
-		if nextChunk, ok := chunkMap[firstChunk.ChunkIndex+1]; ok {
+		if nextChunk, ok := chunkByIndex(chunks, firstChunk.ChunkIndex+1); ok {
 			nextCacheKey := fmt.Sprintf("%s:%d", fileRec.ID, nextChunk.ChunkIndex)
 			if e.getCachedChunk(nextCacheKey) == nil {
 				go func() {
@@ -465,22 +503,12 @@ func (e *Engine) StreamDownload(ctx context.Context, fileID string, w io.Writer)
 		return e.StreamZip(ctx, fileID, w)
 	}
 
-	allChunks, err := e.db.GetChunksForFile(fileID)
-	if err != nil || len(allChunks) == 0 {
-		return fmt.Errorf("no uploaded parts found for %s %w", fileRec.Name, err)
+	chunks, err := e.orderedChunksForFile(fileID)
+	if err != nil {
+		return fmt.Errorf("could not map parts for %s %w", fileRec.Name, err)
 	}
-
-	chunkMap := make(map[int]db.ChunkRecord)
-	for _, ch := range allChunks {
-		if _, exists := chunkMap[ch.ChunkIndex]; !exists {
-			chunkMap[ch.ChunkIndex] = ch
-		}
-	}
-	var chunks []db.ChunkRecord
-	for i := 0; i < len(chunkMap); i++ {
-		if ch, ok := chunkMap[i]; ok {
-			chunks = append(chunks, ch)
-		}
+	if len(chunks) == 0 {
+		return fmt.Errorf("no uploaded parts found for %s", fileRec.Name)
 	}
 
 	log.Printf("streaming %s (%.2f MB, %d parts)", fileRec.Name, float64(fileRec.Size)/(1024*1024), len(chunks))
@@ -678,9 +706,12 @@ func (e *Engine) DownloadFile(ctx context.Context, fileID, localDestPath string)
 		}
 	}
 
-	chunks, err := e.db.GetChunksForFile(fileID)
-	if err != nil || len(chunks) == 0 {
-		return "", fmt.Errorf("no uploaded parts found for %s %w", fileRec.Name, err)
+	chunks, err := e.orderedChunksForFile(fileID)
+	if err != nil {
+		return "", fmt.Errorf("could not map parts for %s %w", fileRec.Name, err)
+	}
+	if len(chunks) == 0 {
+		return "", fmt.Errorf("no uploaded parts found for %s", fileRec.Name)
 	}
 
 	jobID := uuid.New().String()
@@ -725,7 +756,8 @@ func (e *Engine) runDownload(ctx context.Context, tracker *activeDownload, job *
 	}()
 
 	normDest := syswin.NormalizeLongPath(localDestPath)
-	outFile, err := os.OpenFile(normDest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0666)
+	partialPath := normDest + ".part"
+	outFile, err := os.OpenFile(partialPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0666)
 	if err != nil {
 		_ = e.db.UpdateJobStatus(job.ID, db.JobStatusFailed)
 		e.broadcast(uploader.TelemetryEvent{
@@ -736,7 +768,13 @@ func (e *Engine) runDownload(ctx context.Context, tracker *activeDownload, job *
 		})
 		return
 	}
-	defer outFile.Close()
+	published := false
+	defer func() {
+		_ = outFile.Close()
+		if !published {
+			_ = os.Remove(partialPath)
+		}
+	}()
 
 	_ = outFile.Truncate(file.Size)
 
@@ -887,10 +925,33 @@ func (e *Engine) runDownload(ctx context.Context, tracker *activeDownload, job *
 		}
 	}
 
+	if err := outFile.Close(); err != nil {
+		_ = e.db.UpdateJobStatus(job.ID, db.JobStatusFailed)
+		e.broadcast(uploader.TelemetryEvent{
+			JobID:  job.ID,
+			FileID: file.ID,
+			Status: db.JobStatusFailed,
+			Error:  fmt.Sprintf("could not finalize output file %v", err),
+		})
+		return
+	}
+
 	if file.ModTime > 0 {
 		mTime := time.Unix(file.ModTime, 0)
-		_ = os.Chtimes(normDest, mTime, mTime)
+		_ = os.Chtimes(partialPath, mTime, mTime)
 	}
+
+	if err := os.Rename(partialPath, normDest); err != nil {
+		_ = e.db.UpdateJobStatus(job.ID, db.JobStatusFailed)
+		e.broadcast(uploader.TelemetryEvent{
+			JobID:  job.ID,
+			FileID: file.ID,
+			Status: db.JobStatusFailed,
+			Error:  fmt.Sprintf("could not publish output file %v", err),
+		})
+		return
+	}
+	published = true
 
 	_ = e.db.UpdateJobStatus(job.ID, db.JobStatusCompleted)
 	e.broadcast(uploader.TelemetryEvent{
