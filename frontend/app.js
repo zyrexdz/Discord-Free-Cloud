@@ -2006,6 +2006,8 @@ function renderServers(servers) {
             else if (p < 250) pingClass = "ping-med";
             else pingClass = "ping-slow";
             pingText = `${p} ms`;
+        } else if (srv.status) {
+            pingText = srv.status;
         }
 
         const initials = (srv.guild_name || "S").split(" ").map(w => w[0]).slice(0, 2).join("").toUpperCase();
@@ -2039,7 +2041,7 @@ function renderServers(servers) {
                 </div>
                 <div class="server-metric-item">
                     <span class="metric-k">Status</span>
-                    <span class="metric-v" style="color: ${isOnline ? 'var(--accent-green)' : 'var(--accent-red)'};">${isOnline ? 'Active' : 'Offline'}</span>
+                    <span class="metric-v" style="color: ${isOnline ? 'var(--accent-green)' : 'var(--accent-red)'};">${escapeHtml(isOnline ? 'Active' : (srv.status || 'Offline'))}</span>
                 </div>
             </div>
 
@@ -2180,7 +2182,7 @@ async function inspectServerChannels(guildID, guildName) {
             listEl.appendChild(item);
         });
     } else {
-        listEl.innerHTML = `<div class="preview-loading">Could not load channels: ${data.error || 'Server error'}</div>`;
+        listEl.innerHTML = `<div class="preview-loading">Could not load channels: ${escapeHtml(data.error || 'Server error')}</div>`;
     }
 }
 
@@ -2300,23 +2302,34 @@ function initSettingsActions() {
     if (btnSave) {
         btnSave.addEventListener("click", async () => {
             const passInput = document.getElementById("cfg-password");
+            const currentInput = document.getElementById("cfg-current-password");
             const pass = passInput ? passInput.value.trim() : "";
+            const currentPass = currentInput ? currentInput.value : "";
 
             if (!pass) {
                 showToast("Please enter a new password", "error");
+                return;
+            }
+            if (pass.length < 8) {
+                showToast("Password must be at least 8 characters", "error");
+                return;
+            }
+            if (authState.has_password && !currentPass) {
+                showToast("Enter your current password first", "error");
                 return;
             }
 
             const { ok, data } = await apiFetch("/api/auth/set_password", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ password: pass })
+                body: JSON.stringify({ password: pass, current_password: currentPass })
             });
 
             if (ok && data.ok) {
                 showToast("Password updated", "success");
                 addLogEntry("Encryption password updated", "system");
                 if (passInput) passInput.value = "";
+                if (currentInput) currentInput.value = "";
                 loadStatus();
             } else {
                 showToast(`Could not update password: ${data.error || 'Server error'}`, "error");

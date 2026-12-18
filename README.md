@@ -1,15 +1,51 @@
 # Discord Free Cloud
 
-Turn your Discord servers into private, unlimited cloud storage with end-to-end encryption and instant in-browser 4K media streaming.
+Use your own Discord servers as private file storage. Files are encrypted on your PC before they leave it, split into small pieces, and kept in channels you control. You get a dashboard on your computer that looks and works like a small cloud drive. No account, no subscription, no server to rent.
 
-[![Go Version](https://img.shields.io/badge/Go-1.22+-00ADD8.svg)](https://golang.org)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Go](https://img.shields.io/badge/Go-1.25+-00ADD8?style=flat-square&logo=go&logoColor=white)](https://go.dev)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4?style=flat-square&logo=windows&logoColor=white)](#requirements)
 
-![Dashboard Demo](demo.gif)
+![Discord Free Cloud dashboard](dashboard.png)
 
 ---
 
-## Quickstart
+## What it does
+
+- **Big files are fine.** Files are cut into 7.5 MB parts, so you can upload a 10 GB movie or a 500 GB backup without hitting Discord's upload limit.
+- **Encrypted before upload.** Every part is locked with AES-256-GCM on your computer. Discord only sees picture files with scrambled bytes inside.
+- **Files stay yours.** The key never leaves your PC. The only thing that can open your files is your password.
+- **Multi-server copies.** Send each part to more than one Discord server. If one server goes away, the others still have your data.
+- **Watch and listen in the browser.** Video, music, images and PDFs open right in the dashboard, and you can jump around the timeline.
+- **One-click reuse.** If a part was uploaded before, it is not uploaded again.
+- **Password can change without re-uploading.** A random key does the locking, and your password unlocks that key. Change the password any time; old files still open.
+
+---
+
+## How it compares
+
+|  | Discord Free Cloud | Google Drive | Dropbox |
+|---|---|---|---|
+| Price | Free, on servers you already have | $9.99/mo for 2 TB | $11.99/mo for 2 TB |
+| Size limit | Whatever your servers can hold | Plan quota | Plan quota |
+| File size | Any size, split into parts | Plan quota | Plan quota |
+| Encryption | Local, key stays on your PC | Provider side | Provider side |
+| Video | Plays straight from the parts | Re-encoded | Limited |
+| Extra copies | Send parts to several servers | No | No |
+
+Parts live as normal attachments in your own Discord channels. Anyone who can open those channels can see the channel names, how many parts a file has, and how big the uploads are. Discord's rules for bots and file hosting apply like they do for any bot. The app does not hide from Discord; it just splits and encrypts your files before they go out.
+
+---
+
+## Requirements
+
+- Windows 10 or 11
+- [Go 1.25 or newer](https://go.dev/dl/) if you build from source, or grab the release exe
+- A Discord server where you can add a bot, and a bot token from the [Developer Portal](https://discord.com/developers/applications)
+
+---
+
+## Quick start
 
 ```powershell
 git clone https://github.com/zyrexdz/Discord-Free-Cloud.git
@@ -17,96 +53,90 @@ cd Discord-Free-Cloud
 .\start.bat
 ```
 
-Double click `start.bat` anytime to launch the dashboard at `http://127.0.0.1:8080`.
+The dashboard opens at `http://127.0.0.1:8080`. `start.bat` builds the exe the first time if Go is installed, then launches it. Next time just double-click the exe.
 
 ---
 
-## Cloud Storage Comparison
+## Setup
 
-| Feature | Discord Free Cloud | Google Drive | Dropbox | Mega |
-|---|---|---|---|---|
-| **Monthly Price** | **$0 (Free Forever)** | $9.99 / mo (2 TB) | $11.99 / mo (2 TB) | $10.99 / mo (2 TB) |
-| **Total Storage** | **Unlimited ∞** | 15 GB cap | 2 GB cap | 20 GB cap |
-| **Max File Size** | **Unlimited (500 GB+)** | 15 GB cap | 2 GB cap | 20 GB cap |
-| **In-Browser 4K Video** | **Instant (Zero wait)** | Re-encodes video | Slow buffering | Limited |
-| **Encryption Keys** | **Only You (Local PC)** | Google Staff | Dropbox Staff | Mega |
-| **Multi-Server Redundancy** | **Yes** | No | No | No |
-| **Telemetry & Tracking** | **Zero (100% Private)** | Ad tracking | Tracked | Tracked |
+### 1. Make a bot
 
----
+1. Open the [Discord Developer Portal](https://discord.com/developers/applications) and click **New Application**.
+2. Go to **Bot**, click **Reset Token**, and copy the token.
+3. Turn on **Message Content Intent** under the Bot settings.
+4. Go to **OAuth2 > URL Generator**, tick `bot` and `applications.commands`, pick the Administrator permission, and open the link it gives you to add the bot to your server.
 
-## Features
+### 2. Get your server ID
 
-- **No File Size Caps**: Splits large files into 7.5 MB parts automatically, letting you store 10 GB, 50 GB, or 500 GB+ files without hitting Discord's 25 MB limit.
-- **Client-Side AES-256-GCM**: Everything is encrypted with AES-256-GCM on your computer before uploading. Discord never sees raw filenames, file types, or contents.
-- **Instant In-Browser Streaming**: Watch 4K video, listen to music, view images, or read PDFs right inside the browser with fast timeline seeking.
-- **Anti-Ban Protection**: Uses webhooks instead of the Bot API, cycles across storage channels with random jitter, and wraps chunks into valid PNG image containers.
-- **Multi-Server Backup**: Replicate file chunks across multiple Discord servers. If one server is lost, your files remain safe on the others.
-- **Instant Deduplication**: Re-uploading an existing file finishes in 1 second via SHA-256 hash matching.
-- **Lightweight**: Uses ~15 MB RAM idle and ~40 MB during parallel transfers with reusable buffer pools.
+In Discord, enable **Developer Mode** under Settings > Advanced. Right-click your server icon and pick **Copy Server ID**.
 
----
+### 3. Connect and upload
 
-## Performance Benchmarks
-
-Measured on an AMD Ryzen 7 7435HS (8 Cores, 16 Threads, Windows 11, WiFi 6):
-
-| Operation | Throughput | Notes |
-|---|---|---|
-| **AES-256 Encryption** | **1.86 GB/s** | Locks an 8 MB chunk in ~4.5 ms |
-| **AES-256 Decryption** | **1.91 GB/s** | Unlocks an 8 MB chunk in ~4.3 ms |
-| **PNG Container Wrapping** | **2.59 GB/s** | Formats encrypted bytes into valid PNG structure |
-| **PNG Container Extraction** | **12.9 GB/s** | Pulls raw payload with zero overhead |
-| **Upload Speed** | **25 – 38 MB/s** | Parallel worker pipeline across webhooks |
-| **Download & Stream Speed** | **35 – 45 MB/s** | Fast chunk prefetching and range requests |
-| **Idle Memory** | **~15 MB RAM** | Zero background memory bloat |
-
----
-
-## Setup Guide
-
-### 1. Create a Discord Bot
-1. Go to the [Discord Developer Portal](https://discord.com/developers/applications) and create a **New Application**.
-2. Under **Bot**, click **Reset Token**, copy your **Bot Token**, and enable **Message Content Intent**.
-3. Under **OAuth2 > URL Generator**, select `bot` + `applications.commands` with `Administrator` permissions. Open the generated link to invite the bot to your server.
-
-### 2. Get Your Server ID
-1. In Discord settings, go to **Advanced** and enable **Developer Mode**.
-2. Right-click your server icon and select **Copy Server ID**.
-
-### 3. Connect & Upload
 1. Open `http://127.0.0.1:8080`.
-2. Set your encryption password (used locally to derive your AES-256 key).
-3. Paste your **Bot Token** and click **Verify Bot**, then click **Invite Bot** to link it to your server.
-4. Drag and drop any files or folders to start uploading.
+2. Pick a password. It needs at least 8 characters.
+3. Paste your bot token and click **Verify Bot**, then **Invite Bot** if you have not invited it yet.
+4. Drag files or folders into the window.
 
 ---
 
-## Command Line Flags
+## Flags
 
 ```powershell
 .\discord-free-cloud.exe [flags]
 ```
 
-| Flag | Description | Default |
+| Flag | What it does | Default |
 |---|---|---|
-| `-port` | Web dashboard port | `8080` |
-| `-db` | Database file location | `%APPDATA%\DiscordFreeCloud\drive.db` |
-| `-password` | Encryption password (bypass prompt) | none |
-| `-workers` | Number of parallel worker threads | `6` |
-| `-no-browser` | Disable automatic browser launch | `false` |
-| `-no-prompt` | Skip interactive console password prompt | `false` |
+| `-port` | Dashboard port | `8080` |
+| `-db` | Where the index database lives | `%APPDATA%\DiscordFreeCloud\drive.db` |
+| `-password` | Pass the password on the command line | none |
+| `-workers` | Parallel upload/download threads | `6` |
+| `-chunk-size` | Part size in bytes | `7864320` (7.5 MB) |
+| `-no-browser` | Do not open the browser on start | `false` |
+| `-no-prompt` | Do not ask for the password in the console | `false` |
 
 ---
 
-## FAQ
+## Good to know
 
-#### Can Discord see what I upload?
-No. Every file chunk is encrypted with AES-256-GCM and polyglot-wrapped as a valid PNG image before transmission. Discord scanners only see standard image files with encrypted binary payloads.
+**What happens when an attachment link expires?**
+Discord links expire after 24 hours. The app asks Discord for a fresh link whenever you download or stream, so nothing breaks.
 
-#### What happens when Discord attachment links expire?
-Discord attachment URLs expire after 24 hours. The engine automatically requests fresh authenticated attachment URLs on demand during downloads or streaming.
+**What if a server gets removed?**
+When a channel is gone, the app notices the first time it tries to use it, drops that channel, and moves the part to another live channel. A dead server no longer stops an upload.
+
+**Where is my stuff stored on the PC?**
+Only the index database, in `%APPDATA%\DiscordFreeCloud\drive.db`. Your files are not kept on disk. Everything is fetched and decrypted when you open it.
+
+**Can I use more than one Discord server?**
+Yes. Add another bot or server under My Bots and the app spreads parts across them. Each part goes to every connected server, so any one of them has a full copy.
+
+**What does "Invalid Token" mean?**
+Discord stopped accepting the bot token. Tokens stop working when you reset them in the portal or the bot is deleted. Make a new token and paste it in My Bots; the servers come back online.
+
+**Is there anything that could get my account in trouble?**
+You are sending your own data through your own bot, which is how many bots work. Very large amounts of upload traffic can look odd to Discord, so do not run it as a public service for strangers. Keep backups of anything you cannot lose.
 
 ---
 
-If this saved you time, leave a ⭐ to help others find it.
+## Building from source
+
+```powershell
+go build -ldflags="-s -w" -o discord-free-cloud.exe ./cmd/app
+```
+
+Tests:
+
+```powershell
+go test ./...
+```
+
+Release builds are made by pushing a `v*` tag. The workflow builds the exe, makes an installer with Inno Setup, writes checksums, and publishes the release.
+
+---
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+If this helped you, drop a star so other people find it.
