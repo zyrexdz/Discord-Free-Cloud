@@ -59,6 +59,10 @@ type Engine struct {
 	mu         sync.RWMutex
 	activeJobs map[string]*activeUpload
 	listeners  []TelemetryListener
+
+	probeMu     sync.Mutex
+	probedAt    map[string]time.Time
+	probedAlive map[string]bool
 }
 
 type activeUpload struct {
@@ -109,6 +113,14 @@ func (e *Engine) SetMasterKey(key []byte) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.masterKey = key
+}
+
+func (e *Engine) MasterKeyCopy() []byte {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	key := make([]byte, len(e.masterKey))
+	copy(key, e.masterKey)
+	return key
 }
 
 func (e *Engine) HasMasterKey() bool {
@@ -174,6 +186,9 @@ func (e *Engine) UploadFile(ctx context.Context, localFilePath, virtualPath, par
 	}
 
 	fileName := filepath.Base(localFilePath)
+	if virtualPath != "" {
+		fileName = filepath.Base(filepath.ToSlash(virtualPath))
+	}
 	if virtualPath == "" {
 		virtualPath = "/" + fileName
 	}
@@ -250,10 +265,13 @@ func (e *Engine) UploadFile(ctx context.Context, localFilePath, virtualPath, par
 		}
 
 		if len(storageChannels) > 0 {
-			serverChannelSets = append(serverChannelSets, serverChannelSet{
-				target:   t,
-				channels: storageChannels,
-			})
+			live := e.liveChannels(ctx, storageChannels)
+			if len(live) > 0 {
+				serverChannelSets = append(serverChannelSets, serverChannelSet{
+					target:   t,
+					channels: live,
+				})
+			}
 		}
 	}
 
@@ -301,9 +319,11 @@ func (e *Engine) UploadFile(ctx context.Context, localFilePath, virtualPath, par
 	jobID := uuid.New().String()
 
 	totalWorkItems := 0
+	var totalWorkBytes int64
 	for _, scSet := range serverChannelSets {
 		if len(scSet.channels) > 0 {
 			totalWorkItems += totalChunks
+			totalWorkBytes += fileSize
 		}
 	}
 
@@ -312,7 +332,7 @@ func (e *Engine) UploadFile(ctx context.Context, localFilePath, virtualPath, par
 		Type:            "UPLOAD",
 		FileID:          fileRec.ID,
 		FilePath:        localFilePath,
-		TotalBytes:      fileSize * int64(len(serverChannelSets)),
+		TotalBytes:      totalWorkBytes,
 		TotalChunks:     totalWorkItems,
 		CompletedChunks: 0,
 		Status:          db.JobStatusActive,
@@ -393,6 +413,126 @@ func (e *Engine) UploadFile(ctx context.Context, localFilePath, virtualPath, par
 	return jobID, nil
 }
 
+const probeTTL = 10 * time.Minute
+
+func (e *Engine) liveChannels(ctx context.Context, channels []db.ChannelRecord) []db.ChannelRecord {
+	e.probeMu.Lock()
+	if e.probedAt == nil {
+		e.probedAt = make(map[string]time.Time)
+		e.probedAlive = make(map[string]bool)
+	}
+	now := time.Now()
+	var needProbe []int
+	for i, ch := range channels {
+		probed, ok := e.probedAt[ch.ChannelID]
+		if !ok || now.Sub(probed) > probeTTL || !e.probedAlive[ch.ChannelID] {
+			needProbe = append(needProbe, i)
+		}
+	}
+	e.probeMu.Unlock()
+
+	if len(needProbe) > 0 {
+		type probeResult struct {
+			idx   int
+			alive bool
+		}
+		results := make(chan probeResult, len(needProbe))
+		sem := make(chan struct{}, 8)
+		var wg sync.WaitGroup
+		for _, i := range needProbe {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				results <- probeResult{idx: idx, alive: e.discord.WebhookAlive(ctx, channels[idx].WebhookURL)}
+			}(i)
+		}
+		wg.Wait()
+		close(results)
+
+		e.probeMu.Lock()
+		for r := range results {
+			e.probedAt[channels[r.idx].ChannelID] = now
+			e.probedAlive[channels[r.idx].ChannelID] = r.alive
+		}
+		e.probeMu.Unlock()
+	}
+
+	var live []db.ChannelRecord
+	for _, ch := range channels {
+		e.probeMu.Lock()
+		ok := e.probedAlive[ch.ChannelID]
+		e.probeMu.Unlock()
+		if ok {
+			live = append(live, ch)
+		} else {
+			_ = e.db.MarkChannelDead(ch.ChannelID)
+			log.Printf("retired dead storage channel %s (%s)", ch.ChannelName, ch.GuildID)
+		}
+	}
+	return live
+}
+
+func (e *Engine) uploadToLiveChannel(ctx context.Context, item partWorkItem, chunk db.ChunkRecord, filename string, data []byte, metadataMsg string) (*discord.UploadChunkResult, partWorkItem, error) {
+	res, err := e.discord.UploadChunk(ctx, chunk.ChannelID, item.webhook, filename, data, metadataMsg)
+	if err == nil {
+		return res, item, nil
+	}
+
+	if !isDeadChannelError(err) {
+		return nil, item, err
+	}
+
+	log.Printf("channel %s is gone on Discord, retiring it and retrying part %d on another channel", item.chName, chunk.ChunkIndex+1)
+	_ = e.db.MarkChannelDead(chunk.ChannelID)
+
+	tried := map[string]bool{chunk.ChannelID: true}
+	for {
+		channels, listErr := e.db.GetStorageChannelsForGuild(item.guildID)
+		if listErr != nil || len(channels) == 0 {
+			break
+		}
+		var next *db.ChannelRecord
+		for i := range channels {
+			if !tried[channels[i].ChannelID] {
+				next = &channels[i]
+				break
+			}
+		}
+		if next == nil {
+			break
+		}
+		tried[next.ChannelID] = true
+		nextItem := partWorkItem{
+			chunk:    chunk,
+			webhook:  next.WebhookURL,
+			chName:   next.ChannelName,
+			guildID:  next.GuildID,
+			botToken: next.BotToken,
+		}
+		res, retryErr := e.discord.UploadChunk(ctx, next.ChannelID, next.WebhookURL, filename, data, metadataMsg)
+		if retryErr == nil {
+			return res, nextItem, nil
+		}
+		if !isDeadChannelError(retryErr) {
+			return nil, nextItem, retryErr
+		}
+		log.Printf("channel %s is gone on Discord, retiring it", next.ChannelName)
+		_ = e.db.MarkChannelDead(next.ChannelID)
+	}
+
+	return nil, item, fmt.Errorf("no live storage channel left on server %s", item.chName)
+}
+
+func isDeadChannelError(err error) bool {
+	var statusErr *discord.HTTPStatusError
+	if errors.As(err, &statusErr) {
+		return statusErr.Status == 404 || statusErr.Status == 403 || statusErr.Status == 401
+	}
+	return false
+}
+
 func (e *Engine) runUpload(ctx context.Context, tracker *activeUpload, job *db.JobRecord, file *db.FileRecord, normPath string, items []partWorkItem, key []byte) {
 	defer func() {
 		e.mu.Lock()
@@ -463,21 +603,30 @@ func (e *Engine) runUpload(ctx context.Context, tracker *activeUpload, job *db.J
 					chunk := item.chunk
 					atomic.AddInt32(&tracker.activeWorkers, 1)
 
-					chunkSlice := rawBuf[:chunk.ChunkSize]
-					n, err := f.ReadAt(chunkSlice, chunk.ByteOffset)
-					if err != nil && err != io.EOF && n == 0 {
+					readSize := chunk.ChunkSize
+					if readSize > len(rawBuf) {
+						readSize = len(rawBuf)
+					}
+					n, err := f.ReadAt(rawBuf[:readSize], chunk.ByteOffset)
+					if err != nil && err != io.EOF {
 						atomic.AddInt32(&tracker.activeWorkers, -1)
 						log.Printf("read failed at byte offset %d for %s: %v", chunk.ByteOffset, file.Name, err)
 						errChan <- fmt.Errorf("read error on part %d %w", chunk.ChunkIndex, err)
 						return
 					}
+					if n == 0 {
+						atomic.AddInt32(&tracker.activeWorkers, -1)
+						errChan <- fmt.Errorf("part %d is outside the file (offset %d)", chunk.ChunkIndex, chunk.ByteOffset)
+						return
+					}
+					chunkSlice := rawBuf[:n]
 
 					actualChunkBytes := chunkSlice[:n]
 					chunkHash := crypto.ComputeSHA256(actualChunkBytes)
 
-					existingChunk, _ := e.db.FindChunkByHash(chunkHash)
-					if existingChunk != nil && existingChunk.AttachmentURL != "" {
-						_ = e.db.UpdateChunkStatus(chunk.ID, db.StatusCompleted, existingChunk.ChannelID, existingChunk.MessageID, existingChunk.AttachmentID, existingChunk.AttachmentURL)
+					existingChunk, _ := e.db.FindChunkByHashInGuild(chunkHash, chunk.GuildID)
+					if existingChunk != nil && existingChunk.AttachmentURL != "" && existingChunk.GuildID == chunk.GuildID {
+						_ = e.db.UpdateChunkWithGuild(chunk.ID, db.StatusCompleted, chunk.GuildID, existingChunk.ChannelID, existingChunk.MessageID, existingChunk.AttachmentID, existingChunk.AttachmentURL)
 						_ = e.db.UpdateChunkHash(chunk.ID, chunkHash)
 						_ = e.db.IncrementJobCompletedChunks(job.ID)
 
@@ -502,7 +651,7 @@ func (e *Engine) runUpload(ctx context.Context, tracker *activeUpload, job *db.J
 						continue
 					}
 
-					aad := []byte(fmt.Sprintf("%s:%d", file.ID, chunk.ChunkIndex))
+					aad := crypto.ChunkAAD(chunkHash)
 					encryptedPayload, err := crypto.EncryptChunk(actualChunkBytes, key, aad)
 					if err != nil {
 						atomic.AddInt32(&tracker.activeWorkers, -1)
@@ -531,7 +680,7 @@ func (e *Engine) runUpload(ctx context.Context, tracker *activeUpload, job *db.J
 					metadataMsg := fmt.Sprintf("Image Part %d of %d", chunk.ChunkIndex+1, job.TotalChunks)
 					chunkFilename := fmt.Sprintf("image_part_%05d.png", chunk.ChunkIndex)
 
-					res, err := e.discord.UploadChunk(ctx, chunk.ChannelID, item.webhook, chunkFilename, pngWrapped, metadataMsg)
+					res, target, err := e.uploadToLiveChannel(ctx, item, chunk, chunkFilename, pngWrapped, metadataMsg)
 					if err != nil {
 						atomic.AddInt32(&tracker.activeWorkers, -1)
 						_ = e.db.MarkChunkFailed(chunk.ID)
@@ -540,6 +689,7 @@ func (e *Engine) runUpload(ctx context.Context, tracker *activeUpload, job *db.J
 						return
 					}
 
+					item = target
 					_ = e.db.UpdateChunkWithGuild(chunk.ID, db.StatusCompleted, item.guildID, res.ChannelID, res.MessageID, res.AttachmentID, res.AttachmentURL)
 					_ = e.db.UpdateChunkHash(chunk.ID, chunkHash)
 					_ = e.db.IncrementJobCompletedChunks(job.ID)
@@ -629,6 +779,31 @@ func (e *Engine) runUpload(ctx context.Context, tracker *activeUpload, job *db.J
 			Status:     db.JobStatusFailed,
 			Error:      err.Error(),
 			LogMessage: fmt.Sprintf("Upload stopped: %v", err),
+		})
+		return
+	}
+
+	if ctx.Err() != nil {
+		_ = e.db.UpdateJobStatus(job.ID, db.JobStatusPaused)
+		log.Printf("job %s paused", job.ID)
+		e.broadcast(TelemetryEvent{
+			JobID:      job.ID,
+			FileID:     file.ID,
+			Status:     db.JobStatusPaused,
+			LogMessage: "Upload paused",
+		})
+		return
+	}
+
+	if int64(job.TotalChunks) != completedCount {
+		_ = e.db.UpdateJobStatus(job.ID, db.JobStatusFailed)
+		log.Printf("job %s failed: %d of %d parts completed", job.ID, completedCount, job.TotalChunks)
+		e.broadcast(TelemetryEvent{
+			JobID:      job.ID,
+			FileID:     file.ID,
+			Status:     db.JobStatusFailed,
+			Error:      fmt.Sprintf("only %d of %d parts were uploaded", completedCount, job.TotalChunks),
+			LogMessage: fmt.Sprintf("Upload incomplete: %d of %d parts", completedCount, job.TotalChunks),
 		})
 		return
 	}
