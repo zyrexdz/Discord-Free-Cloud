@@ -122,6 +122,7 @@ function initWebSocket() {
             const msg = JSON.parse(event.data);
             handleWsMessage(msg);
         } catch (e) {
+            console.warn("Bad websocket message", e);
         }
     };
 
@@ -295,6 +296,7 @@ window.cancelJob = async function(jobId) {
             renderTransfersDrawer();
         }
     } catch (e) {
+        console.warn("cancelJob failed", e);
     }
 };
 
@@ -387,7 +389,6 @@ function handleWsMessage(rawMsg) {
             : (activeList[0].progress_percent || 0);
 
         const isDeleteOnly = activeList.every(t => t.type === "DELETE");
-        const hasDelete = activeList.some(t => t.type === "DELETE");
 
         if (nameEl) {
             if (activeCount === 1) {
@@ -1291,7 +1292,9 @@ function initModals() {
                     media.pause();
                     media.removeAttribute("src");
                     media.load();
-                } catch (e) {}
+                } catch (e) {
+                    console.warn("media cleanup failed", e);
+                }
             }
             container.innerHTML = "";
         }
@@ -1621,7 +1624,7 @@ function updateBreadcrumbUI() {
     });
     bar.appendChild(rootSpan);
 
-    currentFolderBreadcrumbs.forEach((crumb, idx) => {
+    currentFolderBreadcrumbs.forEach((crumb) => {
         const sep = document.createElement("span");
         sep.textContent = " / ";
         sep.style.margin = "0 4px";
@@ -1677,6 +1680,7 @@ async function openFilePreview(file) {
             const text = await res.text();
             container.innerHTML = `<div class="preview-code-box"><pre>${escapeHtml(text)}</pre></div>`;
         } catch (e) {
+            console.warn("text preview failed", e);
             container.innerHTML = `<div class="preview-loading">Could not load text preview</div>`;
         }
     } else {
@@ -2406,6 +2410,7 @@ function initSettingsActions() {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
+                    confirm: true,
                     all_servers: isAll,
                     target_guild_ids: selectedGuilds
                 })

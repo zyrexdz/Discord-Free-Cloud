@@ -3,6 +3,8 @@ package server
 import (
 	"bytes"
 	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"discord-free-cloud/internal/catalog"
@@ -122,5 +124,86 @@ func TestSanitizeFileName(t *testing.T) {
 		if got := sanitizeFileName(in); got != want {
 			t.Errorf("sanitizeFileName(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestAPIRequiresSessionToken(t *testing.T) {
+	s := newTestServer(t)
+	mux := http.NewServeMux()
+	s.RegisterRoutes(mux)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/files", nil)
+	req.Host = "127.0.0.1:8080"
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /api/files without a session = %d, want 401", rec.Code)
+	}
+
+	token, err := s.issueSession()
+	if err != nil {
+		t.Fatalf("issue session: %v", err)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/files", nil)
+	req.Host = "127.0.0.1:8080"
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: token})
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/files with a session = %d, want 200", rec.Code)
+	}
+}
+
+func TestAPIRejectsCrossSiteOrigin(t *testing.T) {
+	s := newTestServer(t)
+	token, err := s.issueSession()
+	if err != nil {
+		t.Fatalf("issue session: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/files", nil)
+	req.Host = "127.0.0.1:8080"
+	req.Header.Set("Origin", "https://evil.example")
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: token})
+	rec := httptest.NewRecorder()
+	s.withSession(s.handleFiles)(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-site request = %d, want 403", rec.Code)
+	}
+}
+
+func TestDeleteMissingFileReturns404(t *testing.T) {
+	s := newTestServer(t)
+	key, _ := crypto.NewDataKey()
+	s.setDataKey(key)
+
+	body := bytes.NewBufferString(`{"file_id":"does-not-exist"}`)
+	req := httptest.NewRequest(http.MethodPost, "/api/delete", body)
+	req.Host = "127.0.0.1:8080"
+	rec := httptest.NewRecorder()
+	s.handleDelete(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("delete missing file = %d, want 404", rec.Code)
+	}
+}
+
+func TestCleanChannelsNeedsConfirmAndUnlock(t *testing.T) {
+	s := newTestServer(t)
+	req := httptest.NewRequest(http.MethodPost, "/api/channels/clean", bytes.NewBufferString(`{}`))
+	req.Host = "127.0.0.1:8080"
+	rec := httptest.NewRecorder()
+	s.handleCleanChannels(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("clean with locked drive = %d, want 401", rec.Code)
+	}
+
+	key, _ := crypto.NewDataKey()
+	s.setDataKey(key)
+	req = httptest.NewRequest(http.MethodPost, "/api/channels/clean", bytes.NewBufferString(`{"all_servers":true}`))
+	req.Host = "127.0.0.1:8080"
+	rec = httptest.NewRecorder()
+	s.handleCleanChannels(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("clean without confirm = %d, want 400", rec.Code)
 	}
 }

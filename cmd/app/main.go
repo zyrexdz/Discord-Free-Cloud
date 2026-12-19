@@ -147,8 +147,8 @@ func main() {
 			if err != nil {
 				return nil, errors.New("incorrect encryption password")
 			}
-			if passHash != computedHash {
-				_ = database.SetSetting("master_pass_hash", computedHash)
+			if passHash != "" && passHash != computedHash {
+				return nil, errors.New("stored password record does not match the wrapped key")
 			}
 			return dataKey, nil
 		}

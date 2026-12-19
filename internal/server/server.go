@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -10,6 +12,7 @@ import (
 	"io/fs"
 	"log"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -55,17 +58,21 @@ type Server struct {
 
 	wsMu      sync.Mutex
 	wsClients map[*websocket.Conn]bool
+
+	sessionMu     sync.RWMutex
+	sessionTokens map[string]time.Time
 }
 
 func NewServer(database *db.Database, discordClient *discord.Client, upEngine *uploader.Engine, downEngine *downloader.Engine, catManager *catalog.Manager, frontend fs.FS) *Server {
 	s := &Server{
-		db:         database,
-		discord:    discordClient,
-		uploader:   upEngine,
-		downloader: downEngine,
-		catalog:    catManager,
-		frontendFS: frontend,
-		wsClients:  make(map[*websocket.Conn]bool),
+		db:            database,
+		discord:       discordClient,
+		uploader:      upEngine,
+		downloader:    downEngine,
+		catalog:       catManager,
+		frontendFS:    frontend,
+		wsClients:     make(map[*websocket.Conn]bool),
+		sessionTokens: make(map[string]time.Time),
 	}
 
 	telemetryHandler := func(event uploader.TelemetryEvent) {
@@ -126,38 +133,38 @@ func (s *Server) broadcastJSON(payload any) {
 
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/ws", s.handleWebSocket)
-	mux.HandleFunc("/api/status", s.handleStatus)
-	mux.HandleFunc("/api/settings", s.handleSettings)
-	mux.HandleFunc("/api/auto-setup", s.handleAutoSetup)
-	mux.HandleFunc("/api/channels", s.handleChannels)
-	mux.HandleFunc("/api/channels/clean", s.handleCleanChannels)
-	mux.HandleFunc("/api/files", s.handleFiles)
-	mux.HandleFunc("/api/files/create_text", s.handleCreateTextFile)
-	mux.HandleFunc("/api/folders/create", s.handleCreateFolder)
-	mux.HandleFunc("/api/upload/file", s.handleUploadFile)
-	mux.HandleFunc("/api/upload/dir", s.handleUploadDir)
-	mux.HandleFunc("/api/download", s.handleDownload)
-	mux.HandleFunc("/api/download/file", s.handleStreamDownload)
-	mux.HandleFunc("/api/download/check", s.handleDownloadCheck)
-	mux.HandleFunc("/api/delete", s.handleDelete)
-	mux.HandleFunc("/api/catalog/sync", s.handleCatalogSync)
-	mux.HandleFunc("/api/catalog/restore", s.handleCatalogRestore)
-	mux.HandleFunc("/api/jobs", s.handleJobs)
-	mux.HandleFunc("/api/jobs/cancel", s.handleJobCancel)
-	mux.HandleFunc("/api/bots", s.handleBots)
-	mux.HandleFunc("/api/bots/add", s.handleAddBot)
-	mux.HandleFunc("/api/bots/delete", s.handleDeleteBot)
-	mux.HandleFunc("/api/bots/test", s.handleTestBot)
-	mux.HandleFunc("/api/servers", s.handleServers)
-	mux.HandleFunc("/api/servers/sync", s.handleServersSync)
-	mux.HandleFunc("/api/servers/channels", s.handleServerChannels)
-	mux.HandleFunc("/api/servers/health", s.handleServerHealth)
-	mux.HandleFunc("/api/servers/setup_channels", s.handleServerSetupChannels)
-	mux.HandleFunc("/api/stats", s.handleStatus)
-	mux.HandleFunc("/api/upload", s.handleUploadFile)
-	mux.HandleFunc("/api/auth/status", s.handleAuthStatus)
-	mux.HandleFunc("/api/auth/unlock", s.handleAuthUnlock)
-	mux.HandleFunc("/api/auth/set_password", s.handleAuthSetPassword)
+	mux.HandleFunc("/api/status", s.withLocal(s.handleStatus))
+	mux.HandleFunc("/api/settings", s.withSession(s.handleSettings))
+	mux.HandleFunc("/api/auto-setup", s.withSession(s.handleAutoSetup))
+	mux.HandleFunc("/api/channels", s.withSession(s.handleChannels))
+	mux.HandleFunc("/api/channels/clean", s.withSession(s.handleCleanChannels))
+	mux.HandleFunc("/api/files", s.withSession(s.handleFiles))
+	mux.HandleFunc("/api/files/create_text", s.withSession(s.handleCreateTextFile))
+	mux.HandleFunc("/api/folders/create", s.withSession(s.handleCreateFolder))
+	mux.HandleFunc("/api/upload/file", s.withSession(s.handleUploadFile))
+	mux.HandleFunc("/api/upload/dir", s.withSession(s.handleUploadDir))
+	mux.HandleFunc("/api/download", s.withSession(s.handleDownload))
+	mux.HandleFunc("/api/download/file", s.withSession(s.handleStreamDownload))
+	mux.HandleFunc("/api/download/check", s.withSession(s.handleDownloadCheck))
+	mux.HandleFunc("/api/delete", s.withSession(s.handleDelete))
+	mux.HandleFunc("/api/catalog/sync", s.withSession(s.handleCatalogSync))
+	mux.HandleFunc("/api/catalog/restore", s.withSession(s.handleCatalogRestore))
+	mux.HandleFunc("/api/jobs", s.withSession(s.handleJobs))
+	mux.HandleFunc("/api/jobs/cancel", s.withSession(s.handleJobCancel))
+	mux.HandleFunc("/api/bots", s.withSession(s.handleBots))
+	mux.HandleFunc("/api/bots/add", s.withSession(s.handleAddBot))
+	mux.HandleFunc("/api/bots/delete", s.withSession(s.handleDeleteBot))
+	mux.HandleFunc("/api/bots/test", s.withSession(s.handleTestBot))
+	mux.HandleFunc("/api/servers", s.withSession(s.handleServers))
+	mux.HandleFunc("/api/servers/sync", s.withSession(s.handleServersSync))
+	mux.HandleFunc("/api/servers/channels", s.withSession(s.handleServerChannels))
+	mux.HandleFunc("/api/servers/health", s.withSession(s.handleServerHealth))
+	mux.HandleFunc("/api/servers/setup_channels", s.withSession(s.handleServerSetupChannels))
+	mux.HandleFunc("/api/stats", s.withLocal(s.handleStatus))
+	mux.HandleFunc("/api/upload", s.withSession(s.handleUploadFile))
+	mux.HandleFunc("/api/auth/status", s.withLocal(s.handleAuthStatus))
+	mux.HandleFunc("/api/auth/unlock", s.withLocal(s.handleAuthUnlock))
+	mux.HandleFunc("/api/auth/set_password", s.withLocal(s.handleAuthSetPassword))
 
 	var fileHandler http.Handler
 	if _, err := os.Stat(filepath.Join("frontend", "index.html")); err == nil {
@@ -168,7 +175,148 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("/", fileHandler)
 }
 
+const sessionCookieName = "dfc_session"
+
+const sessionLifetime = 12 * time.Hour
+
+func isLoopbackHost(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func (s *Server) isLocalRequest(r *http.Request) bool {
+	if !isLoopbackHost(r.Host) {
+		return false
+	}
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Host, r.Host)
+}
+
+func (s *Server) isAllowedReferer(r *http.Request) bool {
+	referer := r.Header.Get("Referer")
+	if referer == "" {
+		return true
+	}
+	u, err := url.Parse(referer)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Host, r.Host)
+}
+
+func (s *Server) issueSession() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	token := hex.EncodeToString(buf)
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
+	now := time.Now()
+	for existing, expires := range s.sessionTokens {
+		if now.After(expires) {
+			delete(s.sessionTokens, existing)
+		}
+	}
+	s.sessionTokens[token] = now.Add(sessionLifetime)
+	return token, nil
+}
+
+func (s *Server) hasValidSession(r *http.Request) bool {
+	token := ""
+	if c, err := r.Cookie(sessionCookieName); err == nil {
+		token = c.Value
+	}
+	if token == "" {
+		token = r.Header.Get("X-DFC-Session")
+	}
+	if token == "" {
+		return false
+	}
+	s.sessionMu.RLock()
+	defer s.sessionMu.RUnlock()
+	now := time.Now()
+	for candidate, expires := range s.sessionTokens {
+		if subtle.ConstantTimeCompare([]byte(candidate), []byte(token)) == 1 {
+			return now.Before(expires)
+		}
+	}
+	return false
+}
+
+func (s *Server) revokeSessions() {
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
+	clear(s.sessionTokens)
+}
+
+func (s *Server) setSessionCookie(w http.ResponseWriter, token string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   int(sessionLifetime.Seconds()),
+	})
+}
+
+func (s *Server) requireLocal(w http.ResponseWriter, r *http.Request) bool {
+	if !s.isLocalRequest(r) || !s.isAllowedReferer(r) {
+		jsonResponse(w, http.StatusForbidden, map[string]any{"ok": false, "error": "Requests are only accepted from the local dashboard"})
+		return false
+	}
+	return true
+}
+
+func (s *Server) requireSession(w http.ResponseWriter, r *http.Request) bool {
+	if !s.requireLocal(w, r) {
+		return false
+	}
+	if !s.hasValidSession(r) {
+		jsonResponse(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "Dashboard session is not unlocked"})
+		return false
+	}
+	return true
+}
+
+func (s *Server) withSession(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireSession(w, r) {
+			return
+		}
+		h(w, r)
+	}
+}
+
+func (s *Server) withLocal(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireLocal(w, r) {
+			return
+		}
+		h(w, r)
+	}
+}
+
 func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
+	if !s.requireSession(w, r) {
+		return
+	}
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
@@ -412,8 +560,22 @@ func (s *Server) handleCleanChannels(w http.ResponseWriter, r *http.Request) {
 		TargetGuildID  string   `json:"target_guild_id"`
 		TargetGuildIDs []string `json:"target_guild_ids"`
 		AllServers     bool     `json:"all_servers"`
+		Confirm        bool     `json:"confirm"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
+
+	if !s.isDriveUnlocked() {
+		jsonResponse(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "Drive is locked. Enter password to unlock."})
+		return
+	}
+	if !req.Confirm {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "Cleaning channels needs confirm=true"})
+		return
+	}
+	if req.AllServers && len(req.TargetGuildIDs) == 0 {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "List the server IDs to clean explicitly"})
+		return
+	}
 
 	var targetGuilds []string
 	seen := make(map[string]bool)
@@ -975,6 +1137,11 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !s.isDriveUnlocked() {
+		jsonResponse(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "Drive is locked. Enter password to unlock."})
+		return
+	}
+
 	var req struct {
 		FileID  string   `json:"file_id"`
 		FileIDs []string `json:"file_ids"`
@@ -1035,13 +1202,12 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 			}
 			chunks, _ := s.db.GetAllChunksForFile(fileRec.ID)
 			deleteTargets = append(deleteTargets, deleteTarget{fileRec: fileRec, chunks: chunks})
-		} else {
-			chunks, _ := s.db.GetAllChunksForFile(fID)
-			deleteTargets = append(deleteTargets, deleteTarget{
-				fileRec: &db.FileRecord{ID: fID},
-				chunks:  chunks,
-			})
 		}
+	}
+
+	if len(deleteTargets) == 0 {
+		jsonResponse(w, http.StatusNotFound, map[string]any{"ok": false, "error": "No matching files were found"})
+		return
 	}
 
 	deletedCount := 0
@@ -2007,6 +2173,7 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		"ok":           true,
 		"has_password": passHash != "",
 		"is_unlocked":  isUnlocked,
+		"has_session":  s.hasValidSession(r),
 	})
 }
 
@@ -2040,6 +2207,13 @@ func (s *Server) handleAuthUnlock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	token, err := s.issueSession()
+	if err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "Could not create session"})
+		return
+	}
+	s.setSessionCookie(w, token)
+
 	jsonResponse(w, http.StatusOK, map[string]any{
 		"ok":     true,
 		"status": "unlocked",
@@ -2067,6 +2241,13 @@ func (s *Server) handleAuthSetPassword(w http.ResponseWriter, r *http.Request) {
 			jsonResponse(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
+		s.revokeSessions()
+		token, err := s.issueSession()
+		if err != nil {
+			jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "Could not create session"})
+			return
+		}
+		s.setSessionCookie(w, token)
 		jsonResponse(w, http.StatusOK, map[string]any{"ok": true, "status": "password_updated"})
 		return
 	}
@@ -2107,6 +2288,13 @@ func (s *Server) handleAuthSetPassword(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.setDataKey(dataKey)
+
+	token, err := s.issueSession()
+	if err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "Could not create session"})
+		return
+	}
+	s.setSessionCookie(w, token)
 
 	jsonResponse(w, http.StatusOK, map[string]any{
 		"ok":     true,
